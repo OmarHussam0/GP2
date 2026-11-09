@@ -1,3 +1,6 @@
+USE DentalClinicDB_dev;
+GO
+
 -- 0009: ملاحظات على المواعيد
 -- آمن للتشغيل أكثر من مرة (idempotent)
 

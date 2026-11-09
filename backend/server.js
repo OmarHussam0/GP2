@@ -2,6 +2,7 @@ const express = require('express');
 const cors = require('cors');
 require('dotenv').config();
 const { getPool, sql } = require('./db');
+const { checkSchema } = require('./schemaCheck');
 
 const app = express();
 app.use(cors());
@@ -1999,16 +2000,832 @@ app.delete('/api/plan-items/:id', async (req, res) => {
 });
 
 // TODO: سير عمل المبيعات الحقيقي (الصفقة، إصدارات الخطة) في مرحلة لاحقة؛ حالياً نغيّر الحالة فقط
+// ===== المبيعات: إرسال الاستشارة إلى المبيعات وإنشاء الحالة (case) =====
 app.post('/api/consultations/:id/send-to-sales', async (req, res) => {
   try {
     if (!/^\d+$/.test(req.params.id)) return res.status(400).json({ error: 'id غير صالح' });
     const pool = await getPool();
-    const result = await pool
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    try {
+      const cons = await new sql.Request(tx)
+        .input('id', sql.BigInt, req.params.id)
+        .query(`
+          UPDATE dbo.consultations SET status = N'SentToSales'
+          OUTPUT INSERTED.id, INSERTED.patient_id, INSERTED.branch_id
+          WHERE id = @id AND is_deleted = 0
+        `);
+      if (cons.recordset.length === 0) {
+        await tx.rollback();
+        return res.status(404).json({ error: 'الاستشارة غير موجودة' });
+      }
+      const c = cons.recordset[0];
+      const existing = await new sql.Request(tx)
+        .input('cid', sql.BigInt, c.id)
+        .query('SELECT id FROM dbo.cases WITH (UPDLOCK, HOLDLOCK) WHERE consultation_id = @cid');
+      let caseId;
+      if (existing.recordset.length > 0) {
+        caseId = existing.recordset[0].id;
+      } else {
+        const br = await new sql.Request(tx)
+          .input('branch_id', sql.BigInt, c.branch_id)
+          .query('SELECT code FROM dbo.branches WHERE id = @branch_id');
+        const prefix = `SR-${br.recordset[0].code}-`;
+        const nx = await new sql.Request(tx)
+          .input('like', sql.NVarChar, `${likeEscape(prefix)}%`)
+          .query(`
+            SELECT ISNULL(MAX(TRY_CAST(RIGHT(case_code, 5) AS INT)), 0) + 1 AS next_no
+            FROM dbo.cases WITH (UPDLOCK, HOLDLOCK)
+            WHERE case_code LIKE @like ESCAPE '!'
+          `);
+        const caseCode = `${prefix}${String(nx.recordset[0].next_no).padStart(5, '0')}`;
+        const ins = await new sql.Request(tx)
+          .input('cid', sql.BigInt, c.id)
+          .input('patient_id', sql.BigInt, c.patient_id)
+          .input('branch_id', sql.BigInt, c.branch_id)
+          .input('case_code', sql.NVarChar, caseCode)
+          .input('actor', sql.NVarChar, actorOf(req))
+          .query(`
+            INSERT INTO dbo.cases (consultation_id, patient_id, branch_id, current_stage_id, case_code, last_action_by)
+            OUTPUT INSERTED.id
+            SELECT @cid, @patient_id, @branch_id, s.id, @case_code, @actor FROM dbo.case_stages s WHERE s.code = N'Sales'
+          `);
+        caseId = ins.recordset[0].id;
+      }
+      await tx.commit();
+      res.json({ ok: true, id: c.id, status: 'SentToSales', case_id: caseId });
+    } catch (e) {
+      try { await tx.rollback(); } catch (_) { /* already rolled back */ }
+      throw e;
+    }
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ===== المبيعات: الحالات =====
+const PATIENT_NAME_SQL = `CONCAT_WS(' ', p.first_name_ar, p.father_name_ar, p.grandfather_name_ar, p.family_name_ar)`;
+const actorOf = (req) => String((req.body || {}).acted_by || '').trim().slice(0, 100) || null;
+const toFils = (n) => Math.round(Number(n) * 1000);
+const fromFils = (f) => f / 1000;
+
+// يرجع صف الحالة (غير المحذوفة) مع كود مرحلتها، أو null
+async function getCaseRow(pool, id) {
+  const r = await pool
+    .request()
+    .input('id', sql.BigInt, id)
+    .query(`
+      SELECT c.id, c.consultation_id, c.patient_id, c.branch_id, c.chosen_plan_code,
+             c.ids_verified, c.down_payment_received, s.code AS stage_code
+      FROM dbo.cases c
+      JOIN dbo.case_stages s ON s.id = c.current_stage_id
+      WHERE c.id = @id AND c.is_deleted = 0
+    `);
+  return r.recordset[0] || null;
+}
+
+// تعديلات المبيعات مسموحة فقط ما دامت الحالة في مرحلة المبيعات
+function requireSalesStage(c, res) {
+  if (!c) { res.status(404).json({ error: 'الحالة غير موجودة' }); return false; }
+  if (c.stage_code !== 'Sales') { res.status(409).json({ error: 'الحالة ليست في مرحلة المبيعات' }); return false; }
+  return true;
+}
+
+app.get('/api/sales-cases', async (req, res) => {
+  try {
+    const { q, branch_id, doctor_id, date_from, date_to } = req.query;
+    const pool = await getPool();
+    const request = pool.request();
+    const where = [`c.is_deleted = 0`, `s.code IN (N'Sales', N'Legal', N'Completed')`];
+    if (branch_id) {
+      if (!/^\d+$/.test(branch_id)) return res.status(400).json({ error: 'branch_id غير صالح' });
+      request.input('branch_id', sql.BigInt, branch_id);
+      where.push('c.branch_id = @branch_id');
+    }
+    if (doctor_id) {
+      if (!/^\d+$/.test(doctor_id)) return res.status(400).json({ error: 'doctor_id غير صالح' });
+      request.input('doctor_id', sql.BigInt, doctor_id);
+      where.push('cn.doctor_id = @doctor_id');
+    }
+    if (date_from) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date_from)) return res.status(400).json({ error: 'date_from غير صالح' });
+      request.input('date_from', sql.Date, date_from);
+      where.push('c.created_at >= @date_from');
+    }
+    if (date_to) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date_to)) return res.status(400).json({ error: 'date_to غير صالح' });
+      request.input('date_to', sql.Date, date_to);
+      where.push('c.created_at < DATEADD(day, 1, CAST(@date_to AS DATETIME2))');
+    }
+    if (q && q.trim()) {
+      request.input('q', sql.NVarChar, `%${likeEscape(q.trim())}%`);
+      where.push(`(c.case_code LIKE @q ESCAPE '!' OR p.code LIKE @q ESCAPE '!' OR ${PATIENT_NAME_SQL} LIKE @q ESCAPE '!'
+        OR p.national_id LIKE @q ESCAPE '!' OR p.mobile LIKE @q ESCAPE '!'
+        OR cn.consultation_no LIKE @q ESCAPE '!' OR d.display_name_ar LIKE @q ESCAPE '!')`);
+    }
+    const result = await request.query(`
+      SELECT c.id, c.case_code, c.created_at, c.chosen_plan_code, c.ids_verified, c.down_payment_received,
+             c.branch_id, b.name_ar AS branch_name,
+             p.code AS patient_code, p.national_id AS patient_national_id, ${PATIENT_NAME_SQL} AS patient_name,
+             cn.id AS consultation_id, cn.consultation_no, cn.doctor_id,
+             d.display_name_ar AS doctor_name,
+             s.code AS stage_code, s.name_ar AS stage_name_ar, s.name_en AS stage_name_en,
+             (SELECT total_amount FROM dbo.consultation_plans WHERE consultation_id = cn.id AND plan_code = N'A') AS plan_a_total,
+             (SELECT total_amount FROM dbo.consultation_plans WHERE consultation_id = cn.id AND plan_code = N'B') AS plan_b_total,
+             dl.plan_code AS deal_plan_code, dl.discount, dl.final_amount, dl.payment_type,
+             CASE WHEN dl.id IS NULL THEN 0 ELSE 1 END AS has_deal,
+             (SELECT COUNT(*) FROM dbo.case_guarantors cg JOIN dbo.guarantors g ON g.id = cg.guarantor_id
+              WHERE cg.case_id = c.id AND g.is_deleted = 0) AS guarantor_count,
+             c.last_action_by, c.last_activity_at AS last_action_at
+      FROM dbo.cases c
+      JOIN dbo.case_stages s ON s.id = c.current_stage_id
+      JOIN dbo.patients p ON p.id = c.patient_id
+      JOIN dbo.consultations cn ON cn.id = c.consultation_id
+      JOIN dbo.doctors d ON d.id = cn.doctor_id
+      JOIN dbo.branches b ON b.id = c.branch_id
+      OUTER APPLY (SELECT TOP 1 * FROM dbo.deals x WHERE x.case_id = c.id ORDER BY x.id DESC) dl
+      WHERE ${where.join(' AND ')}
+      ORDER BY c.created_at DESC, c.id DESC
+    `);
+    // pending = مرحلة المبيعات | manager = بانتظار قرار المدير (فارغ حاليًا) | completed = قانونية أو مكتمل
+    const pending = [];
+    const completed = [];
+    for (const r of result.recordset) {
+      if (r.stage_code === 'Sales') pending.push(r);
+      else completed.push(r);
+    }
+    const manager = [];
+    res.json({
+      counts: { pending: pending.length, manager: manager.length, completed: completed.length },
+      pending,
+      manager,
+      completed
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+async function loadSalesCase(pool, id) {
+  const head = await pool
+    .request()
+    .input('id', sql.BigInt, id)
+    .query(`
+      SELECT c.id, c.case_code, c.created_at, c.chosen_plan_code, c.ids_verified, c.down_payment_received,
+             c.branch_id, b.name_ar AS branch_name, s.code AS stage_code, s.name_ar AS stage_name_ar,
+             p.id AS patient_id, p.code AS patient_code, p.national_id AS patient_national_id, p.mobile AS patient_mobile,
+             ${PATIENT_NAME_SQL} AS patient_name,
+             cn.id AS consultation_id, cn.consultation_no, cn.created_at AS consultation_date,
+             d.display_name_ar AS doctor_name
+      FROM dbo.cases c
+      JOIN dbo.case_stages s ON s.id = c.current_stage_id
+      JOIN dbo.patients p ON p.id = c.patient_id
+      JOIN dbo.consultations cn ON cn.id = c.consultation_id
+      JOIN dbo.doctors d ON d.id = cn.doctor_id
+      JOIN dbo.branches b ON b.id = c.branch_id
+      WHERE c.id = @id AND c.is_deleted = 0
+    `);
+  if (head.recordset.length === 0) return null;
+  const c = head.recordset[0];
+
+  const [plans, deal, guarantors] = await Promise.all([
+    pool.request().input('cid', sql.BigInt, c.consultation_id)
+      .query('SELECT plan_code, total_amount FROM dbo.consultation_plans WHERE consultation_id = @cid ORDER BY plan_code'),
+    pool.request().input('id', sql.BigInt, id)
+      .query(`SELECT TOP 1 id, plan_code, total_before_discount, discount, final_amount, payment_type, down_payment,
+                     installments_count, period_days, CONVERT(NVARCHAR(10), first_due_date, 23) AS first_due_date,
+                     last_installment_amount
+              FROM dbo.deals WHERE case_id = @id ORDER BY id DESC`),
+    pool.request().input('id', sql.BigInt, id)
+      .query(`
+        SELECT cg.id, g.id AS guarantor_id, g.name_ar, g.national_id, g.phone
+        FROM dbo.case_guarantors cg
+        JOIN dbo.guarantors g ON g.id = cg.guarantor_id
+        WHERE cg.case_id = @id AND g.is_deleted = 0
+        ORDER BY cg.id
+      `)
+  ]);
+  const dealRow = deal.recordset[0] || null;
+  let installments = [];
+  if (dealRow) {
+    const ins = await pool.request().input('deal_id', sql.BigInt, dealRow.id)
+      .query(`SELECT seq_no, CONVERT(NVARCHAR(10), due_date, 23) AS due_date, amount
+              FROM dbo.installments WHERE deal_id = @deal_id ORDER BY seq_no`);
+    installments = ins.recordset;
+  }
+  const planTotals = { A: null, B: null };
+  for (const p of plans.recordset) planTotals[p.plan_code] = Number(p.total_amount);
+  return {
+    ...c,
+    plans: planTotals,
+    deal: dealRow,
+    installments,
+    guarantors: guarantors.recordset
+  };
+}
+
+app.get('/api/sales-cases/:id', async (req, res) => {
+  try {
+    if (!/^\d+$/.test(req.params.id)) return res.status(400).json({ error: 'id غير صالح' });
+    const pool = await getPool();
+    const data = await loadSalesCase(pool, req.params.id);
+    if (!data) return res.status(404).json({ error: 'الحالة غير موجودة' });
+    res.json(data);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// يحسب الصفقة وجدول الأقساط. المقدم + مجموع الأقساط = المبلغ النهائي تمامًا (الباقي على القسط الأخير).
+function computeDeal(total, body) {
+  const b = body || {};
+  const planCode = b.plan_code;
+  if (planCode !== 'A' && planCode !== 'B') return { error: 'الخطة المختارة غير صالحة' };
+  if (total == null) return { error: 'الخطة المختارة غير موجودة في الاستشارة' };
+  if (!(total > 0)) return { error: 'إجمالي الخطة المختارة يجب أن يكون أكبر من صفر' };
+
+  const discount = b.discount === undefined || b.discount === null || b.discount === '' ? 0 : Number(b.discount);
+  if (!Number.isFinite(discount) || discount < 0) return { error: 'الخصم غير صالح' };
+  const totalFils = toFils(total);
+  const discountFils = toFils(discount);
+  if (discountFils > totalFils) return { error: 'الخصم لا يمكن أن يتجاوز إجمالي الخطة' };
+  const finalFils = totalFils - discountFils;
+
+  const paymentType = b.payment_type;
+  if (paymentType !== 'cash' && paymentType !== 'installments') return { error: 'طريقة الدفع غير صالحة' };
+
+  if (paymentType === 'cash') {
+    return {
+      value: {
+        plan_code: planCode, total_before_discount: fromFils(totalFils), discount: fromFils(discountFils),
+        final_amount: fromFils(finalFils), payment_type: 'cash', down_payment: 0,
+        installments_count: 0, period_days: 30, first_due_date: null, last_installment_amount: null
+      },
+      schedule: []
+    };
+  }
+
+  const downFils = b.down_payment === undefined || b.down_payment === null || b.down_payment === '' ? 0 : toFils(b.down_payment);
+  if (!Number.isFinite(downFils) || downFils < 0) return { error: 'المقدم غير صالح' };
+  if (downFils > finalFils) return { error: 'المقدم لا يمكن أن يتجاوز المبلغ النهائي' };
+  if (downFils === finalFils) return { error: 'المقدم يغطي كامل المبلغ — اختر الدفع النقدي' };
+  const count = Number(b.installments_count);
+  if (!Number.isInteger(count) || count < 1 || count > 120) return { error: 'عدد الأقساط يجب أن يكون بين 1 و 120' };
+  const period = Number(b.period_days);
+  if (!Number.isInteger(period) || period < 5 || period > 30 || period % 5 !== 0) {
+    return { error: 'الفترة بالأيام يجب أن تكون من 5 إلى 30 بخطوة 5' };
+  }
+  const first = String(b.first_due_date || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(first) || Number.isNaN(Date.parse(first + 'T00:00:00Z'))) {
+    return { error: 'تاريخ أول قسط مطلوب وغير صالح' };
+  }
+
+  const remaining = finalFils - downFils;
+  const each = Math.round(remaining / count);
+  const lastAmount = remaining - each * (count - 1);
+  if (lastAmount <= 0) return { error: 'عدد الأقساط كبير جدًا بالنسبة للمبلغ المتبقي' };
+  const base = Date.parse(first + 'T00:00:00Z');
+  const schedule = [];
+  for (let seq = 1; seq <= count; seq++) {
+    const due = new Date(base + (seq - 1) * period * 86400000).toISOString().slice(0, 10);
+    schedule.push({ seq_no: seq, due_date: due, amount: fromFils(seq === count ? lastAmount : each) });
+  }
+  return {
+    value: {
+      plan_code: planCode, total_before_discount: fromFils(totalFils), discount: fromFils(discountFils),
+      final_amount: fromFils(finalFils), payment_type: 'installments', down_payment: fromFils(downFils),
+      installments_count: count, period_days: period, first_due_date: first,
+      last_installment_amount: fromFils(lastAmount)
+    },
+    schedule
+  };
+}
+
+app.put('/api/sales-cases/:id/deal', async (req, res) => {
+  try {
+    if (!/^\d+$/.test(req.params.id)) return res.status(400).json({ error: 'id غير صالح' });
+    const pool = await getPool();
+    const c = await getCaseRow(pool, req.params.id);
+    if (!requireSalesStage(c, res)) return;
+
+    const planCode = req.body && req.body.plan_code;
+    const planRes = await pool
       .request()
-      .input('id', sql.BigInt, req.params.id)
-      .query(`UPDATE dbo.consultations SET status = N'SentToSales' OUTPUT INSERTED.id WHERE id = @id AND is_deleted = 0`);
-    if (result.recordset.length === 0) return res.status(404).json({ error: 'الاستشارة غير موجودة' });
-    res.json({ ok: true, id: result.recordset[0].id, status: 'SentToSales' });
+      .input('cid', sql.BigInt, c.consultation_id)
+      .input('code', sql.NVarChar, String(planCode || ''))
+      .query('SELECT total_amount FROM dbo.consultation_plans WHERE consultation_id = @cid AND plan_code = @code');
+    const total = planRes.recordset.length ? Number(planRes.recordset[0].total_amount) : null;
+
+    const calc = computeDeal(total, req.body);
+    if (calc.error) return res.status(400).json({ error: calc.error });
+    const v = calc.value;
+
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    try {
+      // استبدال الصفقة الحالية وجدولها
+      await new sql.Request(tx).input('cid', sql.BigInt, c.id).query(`
+        DELETE i FROM dbo.installments i JOIN dbo.deals d ON d.id = i.deal_id WHERE d.case_id = @cid;
+        DELETE FROM dbo.deals WHERE case_id = @cid;
+      `);
+      const ins = await new sql.Request(tx)
+        .input('case_id', sql.BigInt, c.id)
+        .input('plan_code', sql.NVarChar, v.plan_code)
+        .input('total', sql.Decimal(12, 3), v.total_before_discount)
+        .input('discount', sql.Decimal(12, 3), v.discount)
+        .input('final', sql.Decimal(12, 3), v.final_amount)
+        .input('payment_type', sql.NVarChar, v.payment_type)
+        .input('down', sql.Decimal(12, 3), v.down_payment)
+        .input('count', sql.Int, v.installments_count)
+        .input('period', sql.Int, v.period_days)
+        .input('first', sql.Date, v.first_due_date)
+        .input('last', sql.Decimal(12, 3), v.last_installment_amount)
+        .query(`
+          INSERT INTO dbo.deals (case_id, plan_code, total_before_discount, discount, final_amount, payment_type,
+                                 down_payment, installments_count, period_days, first_due_date, last_installment_amount)
+          OUTPUT INSERTED.id
+          VALUES (@case_id, @plan_code, @total, @discount, @final, @payment_type, @down, @count, @period, @first, @last)
+        `);
+      const dealId = ins.recordset[0].id;
+      for (const row of calc.schedule) {
+        await new sql.Request(tx)
+          .input('deal_id', sql.BigInt, dealId)
+          .input('seq', sql.Int, row.seq_no)
+          .input('due', sql.Date, row.due_date)
+          .input('amount', sql.Decimal(12, 3), row.amount)
+          .query('INSERT INTO dbo.installments (deal_id, seq_no, due_date, amount) VALUES (@deal_id, @seq, @due, @amount)');
+      }
+      await new sql.Request(tx)
+        .input('cid', sql.BigInt, c.id)
+        .input('plan_code', sql.NVarChar, v.plan_code)
+        .input('actor', sql.NVarChar, actorOf(req))
+        .query('UPDATE dbo.cases SET chosen_plan_code = @plan_code, last_activity_at = SYSDATETIME(), last_action_by = COALESCE(@actor, last_action_by) WHERE id = @cid');
+      await tx.commit();
+    } catch (e) {
+      try { await tx.rollback(); } catch (_) { /* already rolled back */ }
+      throw e;
+    }
+    res.json(await loadSalesCase(pool, c.id));
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/sales-cases/:id/guarantors', async (req, res) => {
+  try {
+    if (!/^\d+$/.test(req.params.id)) return res.status(400).json({ error: 'id غير صالح' });
+    const body = req.body || {};
+    const name = String(body.name_ar || '').trim().slice(0, 150);
+    if (!name) return res.status(400).json({ error: 'اسم الكفيل مطلوب' });
+    const nationalId = String(body.national_id || '').trim().slice(0, 30) || null;
+    const phone = String(body.phone || '').trim();
+    const phoneErr = validatePhones({ phone }, [['phone', 'جوال الكفيل', false]]);
+    if (phoneErr) return res.status(400).json({ error: phoneErr });
+
+    const pool = await getPool();
+    const c = await getCaseRow(pool, req.params.id);
+    if (!requireSalesStage(c, res)) return;
+
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    try {
+      const g = await new sql.Request(tx)
+        .input('name', sql.NVarChar, name)
+        .input('nid', sql.NVarChar, nationalId)
+        .input('phone', sql.NVarChar, phone || null)
+        .query('INSERT INTO dbo.guarantors (name_ar, national_id, phone) OUTPUT INSERTED.id VALUES (@name, @nid, @phone)');
+      const link = await new sql.Request(tx)
+        .input('cid', sql.BigInt, c.id)
+        .input('gid', sql.BigInt, g.recordset[0].id)
+        .query('INSERT INTO dbo.case_guarantors (case_id, guarantor_id) OUTPUT INSERTED.id VALUES (@cid, @gid)');
+      await new sql.Request(tx).input('cid', sql.BigInt, c.id)
+        .input('actor', sql.NVarChar, actorOf(req))
+        .query('UPDATE dbo.cases SET last_activity_at = SYSDATETIME(), last_action_by = COALESCE(@actor, last_action_by) WHERE id = @cid');
+      await tx.commit();
+      res.status(201).json({ id: link.recordset[0].id, guarantor_id: g.recordset[0].id });
+    } catch (e) {
+      try { await tx.rollback(); } catch (_) { /* already rolled back */ }
+      throw e;
+    }
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// فك ارتباط الكفيل بالحالة (الكفيل نفسه يُحذف حذفًا ناعمًا)
+app.delete('/api/case-guarantors/:id', async (req, res) => {
+  try {
+    if (!/^\d+$/.test(req.params.id)) return res.status(400).json({ error: 'id غير صالح' });
+    const pool = await getPool();
+    const link = await pool.request().input('id', sql.BigInt, req.params.id)
+      .query('SELECT id, case_id, guarantor_id FROM dbo.case_guarantors WHERE id = @id');
+    if (link.recordset.length === 0) return res.status(404).json({ error: 'الكفيل غير موجود' });
+    const l = link.recordset[0];
+    const c = await getCaseRow(pool, l.case_id);
+    if (!requireSalesStage(c, res)) return;
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    try {
+      await new sql.Request(tx).input('id', sql.BigInt, l.id).query('DELETE FROM dbo.case_guarantors WHERE id = @id');
+      await new sql.Request(tx).input('gid', sql.BigInt, l.guarantor_id).query(`
+        UPDATE dbo.guarantors SET is_deleted = 1
+        WHERE id = @gid AND NOT EXISTS (SELECT 1 FROM dbo.case_guarantors WHERE guarantor_id = @gid)
+      `);
+      await new sql.Request(tx).input('cid', sql.BigInt, c.id)
+        .input('actor', sql.NVarChar, actorOf(req))
+        .query('UPDATE dbo.cases SET last_activity_at = SYSDATETIME(), last_action_by = COALESCE(@actor, last_action_by) WHERE id = @cid');
+      await tx.commit();
+    } catch (e) {
+      try { await tx.rollback(); } catch (_) { /* already rolled back */ }
+      throw e;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put('/api/sales-cases/:id/checklist', async (req, res) => {
+  try {
+    if (!/^\d+$/.test(req.params.id)) return res.status(400).json({ error: 'id غير صالح' });
+    const { ids_verified, down_payment_received } = req.body || {};
+    const pool = await getPool();
+    const c = await getCaseRow(pool, req.params.id);
+    if (!requireSalesStage(c, res)) return;
+    await pool.request()
+      .input('id', sql.BigInt, c.id)
+      .input('ids', sql.Bit, ids_verified ? 1 : 0)
+      .input('down', sql.Bit, down_payment_received ? 1 : 0)
+      .input('actor', sql.NVarChar, actorOf(req))
+      .query(`UPDATE dbo.cases SET ids_verified = @ids, down_payment_received = @down, last_activity_at = SYSDATETIME(),
+              last_action_by = COALESCE(@actor, last_action_by) WHERE id = @id`);
+    res.json({ ids_verified: !!ids_verified, down_payment_received: !!down_payment_received });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/sales-cases/:id/send-to-legal', async (req, res) => {
+  try {
+    if (!/^\d+$/.test(req.params.id)) return res.status(400).json({ error: 'id غير صالح' });
+    const pool = await getPool();
+    const c = await getCaseRow(pool, req.params.id);
+    if (!requireSalesStage(c, res)) return;
+    if (!c.chosen_plan_code) return res.status(400).json({ error: 'اختر الخطة أولًا' });
+    const deal = await pool.request().input('id', sql.BigInt, c.id)
+      .query('SELECT TOP 1 payment_type FROM dbo.deals WHERE case_id = @id ORDER BY id DESC');
+    if (deal.recordset.length === 0) return res.status(400).json({ error: 'احفظ الصفقة أولًا' });
+    if (!c.ids_verified) return res.status(400).json({ error: 'يجب التحقق من الهويات أولًا' });
+    if (deal.recordset[0].payment_type === 'installments' && !c.down_payment_received) {
+      return res.status(400).json({ error: 'يجب استلام الدفعة الأولى (المقدم) أولًا' });
+    }
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    let invoiceNo;
+    try {
+      const cur = await new sql.Request(tx).input('id', sql.BigInt, c.id)
+        .query('SELECT invoice_no FROM dbo.cases WITH (UPDLOCK, HOLDLOCK) WHERE id = @id');
+      invoiceNo = cur.recordset[0].invoice_no;
+      if (!invoiceNo) invoiceNo = await nextInvoiceNo(tx, c.branch_id);
+      await new sql.Request(tx).input('id', sql.BigInt, c.id).input('actor', sql.NVarChar, actorOf(req))
+        .input('invoice', sql.NVarChar, invoiceNo).query(`
+        UPDATE dbo.cases
+        SET current_stage_id = (SELECT id FROM dbo.case_stages WHERE code = N'Legal'), last_activity_at = SYSDATETIME(),
+            last_action_by = COALESCE(@actor, last_action_by), invoice_no = @invoice
+        WHERE id = @id
+      `);
+      await logCaseEvent(tx, c.id, 'sent_to_legal', 'Sales', 'Legal', null, actorOf(req));
+      await tx.commit();
+    } catch (e) {
+      try { await tx.rollback(); } catch (_) { /* already rolled back */ }
+      throw e;
+    }
+    res.json({ ok: true, id: c.id, stage: 'Legal', invoice_no: invoiceNo });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ===== الشؤون القانونية (المرحلة 1) =====
+// ملاحظة: يجب تشغيل sql/0018_legal.sql قبل استخدام هذه المسارات
+
+// سجل الأحداث؛ يعمل داخل معاملة (tx) أو على pool
+async function logCaseEvent(runner, caseId, action, fromCode, toCode, reason, byUser) {
+  await new sql.Request(runner)
+    .input('cid', sql.BigInt, caseId)
+    .input('action', sql.NVarChar, action)
+    .input('from', sql.NVarChar, fromCode || null)
+    .input('to', sql.NVarChar, toCode || null)
+    .input('reason', sql.NVarChar, reason ? String(reason).slice(0, 300) : null)
+    .input('by', sql.NVarChar, byUser || null)
+    .query(`
+      INSERT INTO dbo.case_events (case_id, action, from_stage_id, to_stage_id, reason, by_user)
+      VALUES (@cid, @action,
+              (SELECT id FROM dbo.case_stages WHERE code = @from),
+              (SELECT id FROM dbo.case_stages WHERE code = @to),
+              @reason, @by)
+    `);
+}
+
+// رقم الفاتورة التالي للفرع: PI-<رمز الفرع>-<5 أرقام> (داخل معاملة)
+async function nextInvoiceNo(tx, branchId) {
+  const br = await new sql.Request(tx).input('b', sql.BigInt, branchId)
+    .query('SELECT code FROM dbo.branches WHERE id = @b');
+  const prefix = `PI-${br.recordset[0].code}-`;
+  const nx = await new sql.Request(tx)
+    .input('like', sql.NVarChar, `${likeEscape(prefix)}%`)
+    .query(`
+      SELECT ISNULL(MAX(TRY_CAST(RIGHT(invoice_no, 5) AS INT)), 0) + 1 AS next_no
+      FROM dbo.cases WITH (UPDLOCK, HOLDLOCK)
+      WHERE invoice_no LIKE @like ESCAPE '!'
+    `);
+  return `${prefix}${String(nx.recordset[0].next_no).padStart(5, '0')}`;
+}
+
+const LEGAL_STAGES = ['Legal', 'Completed'];
+
+app.get('/api/legal-cases', async (req, res) => {
+  try {
+    const { q, branch_id, doctor_id, date_from, date_to } = req.query;
+    const pool = await getPool();
+    const request = pool.request();
+    const where = [`c.is_deleted = 0`, `s.code IN (N'Legal', N'Completed')`];
+    if (branch_id) {
+      if (!/^\d+$/.test(branch_id)) return res.status(400).json({ error: 'branch_id غير صالح' });
+      request.input('branch_id', sql.BigInt, branch_id);
+      where.push('c.branch_id = @branch_id');
+    }
+    if (doctor_id) {
+      if (!/^\d+$/.test(doctor_id)) return res.status(400).json({ error: 'doctor_id غير صالح' });
+      request.input('doctor_id', sql.BigInt, doctor_id);
+      where.push('cn.doctor_id = @doctor_id');
+    }
+    if (date_from) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date_from)) return res.status(400).json({ error: 'date_from غير صالح' });
+      request.input('date_from', sql.Date, date_from);
+      where.push('ev.[at] >= @date_from');
+    }
+    if (date_to) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date_to)) return res.status(400).json({ error: 'date_to غير صالح' });
+      request.input('date_to', sql.Date, date_to);
+      where.push('ev.[at] < DATEADD(day, 1, CAST(@date_to AS DATETIME2))');
+    }
+    if (q && q.trim()) {
+      request.input('q', sql.NVarChar, `%${likeEscape(q.trim())}%`);
+      where.push(`(c.invoice_no LIKE @q ESCAPE '!' OR cn.consultation_no LIKE @q ESCAPE '!'
+        OR p.code LIKE @q ESCAPE '!' OR p.national_id LIKE @q ESCAPE '!' OR ${PATIENT_NAME_SQL} LIKE @q ESCAPE '!')`);
+    }
+    const result = await request.query(`
+      SELECT c.id, c.invoice_no, c.case_code, c.branch_id, b.name_ar AS branch_name,
+             p.code AS patient_code, p.national_id AS patient_national_id, ${PATIENT_NAME_SQL} AS patient_name,
+             cn.consultation_no, d.display_name_ar AS doctor_name,
+             COALESCE(dl.plan_code, c.chosen_plan_code) AS plan_code, dl.final_amount, dl.payment_type,
+             (SELECT COUNT(*) FROM dbo.case_guarantors cg JOIN dbo.guarantors g ON g.id = cg.guarantor_id
+              WHERE cg.case_id = c.id AND g.is_deleted = 0) AS guarantor_count,
+             ev.[at] AS [date],
+             s.code AS stage_code, s.name_ar AS stage_name_ar, s.name_en AS stage_name_en
+      FROM dbo.cases c
+      JOIN dbo.case_stages s ON s.id = c.current_stage_id
+      JOIN dbo.patients p ON p.id = c.patient_id
+      JOIN dbo.consultations cn ON cn.id = c.consultation_id
+      JOIN dbo.doctors d ON d.id = cn.doctor_id
+      JOIN dbo.branches b ON b.id = c.branch_id
+      OUTER APPLY (SELECT TOP 1 * FROM dbo.deals x WHERE x.case_id = c.id ORDER BY x.id DESC) dl
+      OUTER APPLY (
+        SELECT COALESCE(
+          (SELECT MAX(e.[at]) FROM dbo.case_events e WHERE e.case_id = c.id
+             AND e.action = CASE WHEN s.code = N'Completed' THEN N'completed' ELSE N'sent_to_legal' END),
+          c.last_activity_at) AS [at]
+      ) ev
+      WHERE ${where.join(' AND ')}
+      ORDER BY ev.[at] DESC, c.id DESC
+    `);
+    const awaiting = result.recordset.filter((r) => r.stage_code === 'Legal');
+    const history = result.recordset.filter((r) => r.stage_code === 'Completed');
+    res.json({ counts: { awaiting: awaiting.length, history: history.length }, awaiting, history });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// مراجعة كاملة لحالة في القانونية/المكتمل
+async function loadLegalCase(pool, id) {
+  const base = await loadSalesCase(pool, id);
+  if (!base || !LEGAL_STAGES.includes(base.stage_code)) return null;
+
+  const [extra, itemsRes, docsRes, eventsRes] = await Promise.all([
+    pool.request().input('id', sql.BigInt, id).query(`
+      SELECT c.invoice_no, c.last_action_by,
+             (SELECT TOP 1 e.by_user FROM dbo.case_events e WHERE e.case_id = c.id AND e.action = N'sent_to_legal' ORDER BY e.id DESC) AS sent_by,
+             (SELECT TOP 1 e.[at] FROM dbo.case_events e WHERE e.case_id = c.id AND e.action = N'sent_to_legal' ORDER BY e.id DESC) AS sent_at,
+             c.last_activity_at
+      FROM dbo.cases c WHERE c.id = @id`),
+    pool.request().input('cid', sql.BigInt, base.consultation_id).input('plan', sql.NVarChar, base.deal ? base.deal.plan_code : base.chosen_plan_code || '')
+      .query(`
+        SELECT i.id, i.scope, i.tooth_fdi, i.jaw, i.qty, i.unit_price, i.line_total,
+               pr.id AS procedure_id, pr.name_ar AS procedure_name_ar, pr.name_en AS procedure_name_en,
+               pt.id AS type_id, pt.name_ar AS type_name_ar, pt.name_en AS type_name_en,
+               mu.name_ar AS unit_name_ar, mu.name_en AS unit_name_en
+        FROM dbo.plan_items i
+        JOIN dbo.consultation_plans cp ON cp.id = i.consultation_plan_id
+        JOIN dbo.procedures pr ON pr.id = i.procedure_id
+        LEFT JOIN dbo.procedure_types pt ON pt.id = pr.procedure_type_id
+        LEFT JOIN dbo.measurement_units mu ON mu.id = pr.measurement_unit_id
+        WHERE cp.consultation_id = @cid AND cp.plan_code = @plan
+        ORDER BY pt.id, i.sort_order, i.id`),
+    pool.request().input('id', sql.BigInt, id).query(`
+      SELECT dt.id AS type_id, dt.code, dt.name_ar, dt.name_en, dt.sort_order,
+             cd.doc_no, cd.issued_at, cd.issued_by
+      FROM dbo.document_types dt
+      LEFT JOIN dbo.case_documents cd ON cd.document_type_id = dt.id AND cd.case_id = @id
+      WHERE dt.is_active = 1
+      ORDER BY dt.sort_order`),
+    pool.request().input('id', sql.BigInt, id).query(`
+      SELECT e.id, e.action, fs.code AS from_stage, ts.code AS to_stage, fs.name_ar AS from_stage_ar, ts.name_ar AS to_stage_ar,
+             e.reason, e.by_user, e.[at]
+      FROM dbo.case_events e
+      LEFT JOIN dbo.case_stages fs ON fs.id = e.from_stage_id
+      LEFT JOIN dbo.case_stages ts ON ts.id = e.to_stage_id
+      WHERE e.case_id = @id
+      ORDER BY e.[at] DESC, e.id DESC`)
+  ]);
+  const ex = extra.recordset[0] || {};
+
+  // تجميع حسب نوع الإجراء
+  const groups = [];
+  const byType = new Map();
+  for (const it of itemsRes.recordset) {
+    const key = it.type_id == null ? 'none' : String(it.type_id);
+    if (!byType.has(key)) {
+      const g = { type_id: it.type_id, type_name_ar: it.type_name_ar || 'أخرى', type_name_en: it.type_name_en || 'Other', items: [], subtotal: 0 };
+      byType.set(key, g);
+      groups.push(g);
+    }
+    const g = byType.get(key);
+    g.items.push(it);
+    g.subtotal += Number(it.line_total || 0);
+  }
+  const grandTotal = groups.reduce((s, g) => s + g.subtotal, 0);
+
+  const documents = docsRes.recordset.map((d) => ({
+    ...d,
+    available: d.code !== 'PromissoryNote',
+    issued: !!d.doc_no
+  }));
+
+  return {
+    ...base,
+    invoice_no: ex.invoice_no,
+    sent_by: ex.sent_by || ex.last_action_by || null,
+    sent_at: ex.sent_at || ex.last_activity_at || null,
+    procedure_groups: groups,
+    procedures_total: grandTotal,
+    documents,
+    events: eventsRes.recordset
+  };
+}
+
+function legalIdOk(req, res) {
+  if (!/^\d+$/.test(req.params.id)) { res.status(400).json({ error: 'id غير صالح' }); return false; }
+  return true;
+}
+
+app.get('/api/legal-cases/:id', async (req, res) => {
+  try {
+    if (!legalIdOk(req, res)) return;
+    const pool = await getPool();
+    const data = await loadLegalCase(pool, req.params.id);
+    if (!data) return res.status(404).json({ error: 'الحالة غير موجودة في الشؤون القانونية' });
+    res.json(data);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// إصدار مستند: يعطي رقمًا في أول مرة (idempotent) ويرجع بيانات الطباعة
+app.post('/api/legal-cases/:id/documents/:typeCode/issue', async (req, res) => {
+  try {
+    if (!legalIdOk(req, res)) return;
+    const pool = await getPool();
+    const c = await getCaseRow(pool, req.params.id);
+    if (!c) return res.status(404).json({ error: 'الحالة غير موجودة' });
+    if (!LEGAL_STAGES.includes(c.stage_code)) return res.status(409).json({ error: 'الحالة ليست في الشؤون القانونية' });
+
+    const dt = await pool.request().input('code', sql.NVarChar, req.params.typeCode)
+      .query('SELECT id, code, name_ar, name_en FROM dbo.document_types WHERE code = @code AND is_active = 1');
+    if (dt.recordset.length === 0) return res.status(404).json({ error: 'نوع المستند غير موجود' });
+    const type = dt.recordset[0];
+
+    let document;
+    if (type.code === 'PromissoryNote') {
+      // خارج النظام: لا رقم ولا إصدار
+      document = { type_code: type.code, name_ar: type.name_ar, name_en: type.name_en, doc_no: null, issued_at: null, issued_by: null, available: false, label: 'غير متاح' };
+    } else {
+      const tx = new sql.Transaction(pool);
+      await tx.begin();
+      try {
+        let row = (await new sql.Request(tx).input('cid', sql.BigInt, c.id).input('t', sql.BigInt, type.id)
+          .query('SELECT doc_no, issued_at, issued_by FROM dbo.case_documents WITH (UPDLOCK, HOLDLOCK) WHERE case_id = @cid AND document_type_id = @t')).recordset[0];
+        if (!row) {
+          const br = await new sql.Request(tx).input('b', sql.BigInt, c.branch_id).query('SELECT code FROM dbo.branches WHERE id = @b');
+          const prefix = `${br.recordset[0].code}-${new Date().getFullYear()}/`;
+          const nx = await new sql.Request(tx)
+            .input('t', sql.BigInt, type.id)
+            .input('like', sql.NVarChar, `${likeEscape(prefix)}%`)
+            .query(`
+              SELECT ISNULL(MAX(TRY_CAST(SUBSTRING(doc_no, CHARINDEX('/', doc_no) + 1, 20) AS INT)), 0) + 1 AS next_no
+              FROM dbo.case_documents WITH (UPDLOCK, HOLDLOCK)
+              WHERE document_type_id = @t AND doc_no LIKE @like ESCAPE '!'
+            `);
+          const docNo = `${prefix}${nx.recordset[0].next_no}`;
+          row = (await new sql.Request(tx)
+            .input('cid', sql.BigInt, c.id).input('t', sql.BigInt, type.id)
+            .input('no', sql.NVarChar, docNo).input('by', sql.NVarChar, actorOf(req))
+            .query(`INSERT INTO dbo.case_documents (case_id, document_type_id, doc_no, issued_at, issued_by)
+                    OUTPUT INSERTED.doc_no, INSERTED.issued_at, INSERTED.issued_by
+                    VALUES (@cid, @t, @no, SYSDATETIME(), @by)`)).recordset[0];
+          await logCaseEvent(tx, c.id, 'document_issued', null, null, `${type.code} ${docNo}`, actorOf(req));
+        }
+        await tx.commit();
+        document = { type_code: type.code, name_ar: type.name_ar, name_en: type.name_en, ...row, available: true };
+      } catch (e) {
+        try { await tx.rollback(); } catch (_) { /* already rolled back */ }
+        throw e;
+      }
+    }
+    const data = await loadLegalCase(pool, c.id);
+    res.json({ document, case: data });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// موافقة المريض: القانونية -> مكتمل
+app.post('/api/legal-cases/:id/approve', async (req, res) => {
+  try {
+    if (!legalIdOk(req, res)) return;
+    const pool = await getPool();
+    const c = await getCaseRow(pool, req.params.id);
+    if (!c) return res.status(404).json({ error: 'الحالة غير موجودة' });
+    if (c.stage_code !== 'Legal') return res.status(409).json({ error: 'الحالة ليست بانتظار موافقة المريض' });
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    try {
+      await new sql.Request(tx).input('id', sql.BigInt, c.id).input('actor', sql.NVarChar, actorOf(req)).query(`
+        UPDATE dbo.cases
+        SET current_stage_id = (SELECT id FROM dbo.case_stages WHERE code = N'Completed'), last_activity_at = SYSDATETIME(),
+            last_action_by = COALESCE(@actor, last_action_by)
+        WHERE id = @id`);
+      await logCaseEvent(tx, c.id, 'completed', 'Legal', 'Completed', null, actorOf(req));
+      await tx.commit();
+    } catch (e) {
+      try { await tx.rollback(); } catch (_) { /* already rolled back */ }
+      throw e;
+    }
+    res.json({ ok: true, id: c.id, stage: 'Completed' });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// إرجاع للمبيعات (من القانونية أو إلغاء قرار مكتمل) - السبب إلزامي
+app.post('/api/legal-cases/:id/return-to-sales', async (req, res) => {
+  try {
+    if (!legalIdOk(req, res)) return;
+    const reason = String((req.body || {}).reason || '').trim();
+    if (!reason) return res.status(400).json({ error: 'سبب الإرجاع مطلوب' });
+    if (reason.length > 300) return res.status(400).json({ error: 'السبب يجب ألا يتجاوز 300 حرف' });
+    const pool = await getPool();
+    const c = await getCaseRow(pool, req.params.id);
+    if (!c) return res.status(404).json({ error: 'الحالة غير موجودة' });
+    if (!LEGAL_STAGES.includes(c.stage_code)) return res.status(409).json({ error: 'الحالة ليست في الشؤون القانونية' });
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    try {
+      await new sql.Request(tx).input('id', sql.BigInt, c.id).input('actor', sql.NVarChar, actorOf(req)).query(`
+        UPDATE dbo.cases
+        SET current_stage_id = (SELECT id FROM dbo.case_stages WHERE code = N'Sales'), last_activity_at = SYSDATETIME(),
+            last_action_by = COALESCE(@actor, last_action_by)
+        WHERE id = @id`);
+      await logCaseEvent(tx, c.id, 'returned_to_sales', c.stage_code, 'Sales', reason, actorOf(req));
+      await tx.commit();
+    } catch (e) {
+      try { await tx.rollback(); } catch (_) { /* already rolled back */ }
+      throw e;
+    }
+    res.json({ ok: true, id: c.id, stage: 'Sales' });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: err.message });
@@ -2018,4 +2835,6 @@ app.post('/api/consultations/:id/send-to-sales', async (req, res) => {
 const PORT = process.env.PORT || 4000;
 app.listen(PORT, () => {
   console.log(`GP2 backend running on http://localhost:${PORT}`);
+  // فحص الهيكل عند الإقلاع (تحذير فقط؛ لا يوقف السيرفر)
+  checkSchema(getPool).catch((e) => console.warn('⚠ Schema check failed:', e.message));
 });

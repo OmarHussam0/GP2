@@ -45,7 +45,7 @@ ALTER ROLE db_datawriter ADD MEMBER gp2_app;
 GO
 ```
 
-**ب. شغّل ملفات الـ SQL بالترتيب** من مجلد `sql/`، من `0002` حتى `0015`:
+**ب. شغّل ملفات الـ SQL بالترتيب** من مجلد `sql/`، من `0002` حتى `0018` (كل الملفات الموجودة في المجلد بالترتيب الرقمي):
 
 ```
 0002_branches_and_numbers.sql
@@ -62,6 +62,9 @@ GO
 0013_procedures_reconcile.sql
 0014_consultations.sql
 0015_consultation_health_and_other.sql
+0016_sales_cases.sql
+0017_case_code.sql
+0018_legal.sql
 ```
 
 لكل ملف: افتحه في SSMS، تأكد أن النافذة متصلة بقاعدة `DentalClinicDB_dev`، ثم حدّد الكل (Ctrl+A) وشغّل (F5).
@@ -97,7 +100,8 @@ PORT=4000
 ثم شغّله:
 
 ```bash
-npm start
+npm run dev    # أثناء التطوير: يعيد تشغيل الباك إند تلقائيًا عند تعديل الملفات (nodemon)
+# أو: npm start  (تشغيل عادي بدون إعادة تحميل)
 ```
 
 يعمل على: <http://localhost:4000>

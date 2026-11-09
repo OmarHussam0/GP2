@@ -5,6 +5,8 @@ import TablePage from './TestTables.jsx';
 import AppointmentsPage from './Appointments.jsx';
 import VisitsPage from './Visits.jsx';
 import SalesLeadsPage from './SalesLeads.jsx';
+import SalesCasesPage from './SalesCases.jsx';
+import LegalCasesPage from './LegalCases.jsx';
 import ClinicPage from './Clinic.jsx';
 import ProceduresPage from './Procedures.jsx';
 import ConsultationPage from './Consultation.jsx';
@@ -40,10 +42,10 @@ const emptyForm = {
   notes: ''
 };
 
-const NAV_KEYS = ['patients', 'employees', 'doctors', 'appointments', 'visits', 'blacklist', 'sales-leads', 'clinic', 'procedures-tooth', 'procedures-other'];
+const NAV_KEYS = ['patients', 'employees', 'doctors', 'appointments', 'visits', 'blacklist', 'sales-leads', 'sales', 'legal', 'clinic', 'procedures-tooth', 'procedures-other'];
 
 // الصفحات التي تستخدم تخطيط المرضى (شريط علوي + قائمة جانبية قابلة للطي)
-const PATIENTS_LAYOUT_PAGES = ['patients', 'appointments', 'visits', 'sales-leads', 'clinic', 'procedures-tooth', 'procedures-other', 'consultation'];
+const PATIENTS_LAYOUT_PAGES = ['patients', 'appointments', 'visits', 'sales-leads', 'sales', 'legal', 'clinic', 'procedures-tooth', 'procedures-other', 'consultation'];
 
 function Field({ label, required, children }) {
   return (
@@ -80,51 +82,64 @@ const icons = {
   print: <Icon><path d="M6 9V3h12v6M6 18H4a1 1 0 0 1-1-1v-6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v6a1 1 0 0 1-1 1h-2" /><rect x="6" y="14" width="12" height="7" /></Icon>
 };
 
+// مجموعات القائمة الجانبية؛ المفاتيح غير الموجودة في NAV_KEYS تُتجاهل
+const NAV_GROUPS = [
+  { key: 'patientsGroup', items: ['patients', 'appointments', 'visits', 'blacklist'] },
+  { key: 'clinicGroup', items: ['clinic', 'procedures-tooth', 'procedures-other'] },
+  { key: 'salesGroup', items: ['sales-leads', 'sales', 'legal'] },
+  { key: 'adminGroup', items: ['doctors', 'employees'] }
+];
+
+const NAV_ICONS = {
+  patients: <Icon><circle cx="12" cy="8" r="4" /><path d="M4 21c0-4 3.6-7 8-7s8 3 8 7" /></Icon>,
+  appointments: <Icon><rect x="3" y="5" width="18" height="16" rx="2" /><path d="M3 10h18M8 3v4M16 3v4" /></Icon>,
+  visits: <Icon><path d="M3 12h4l3-8 4 16 3-8h4" /></Icon>,
+  blacklist: <Icon><circle cx="12" cy="12" r="9" /><path d="M5.6 5.6l12.8 12.8" /></Icon>,
+  clinic: <Icon><path d="M4 21V7l8-4 8 4v14M9 21v-6h6v6M12 8v3M10.5 9.5h3" /></Icon>,
+  'procedures-tooth': <Icon><path d="M7 3c-2.5 0-4 2-4 4.5 0 2 1 3 1.5 5S5 21 7 21c1.5 0 1.5-4 3-4h4c1.5 0 1.5 4 3 4 2 0 1.5-6.500 2.500-8.500S21 9.500 21 7.500C21 5 19.500 3 17 3c-2 0-3 1-5 1S9 3 7 3z" /></Icon>,
+  'procedures-other': <Icon><path d="M9 4h6v5l4 9a2 2 0 0 1-1.800 3H6.800A2 2 0 0 1 5 18l4-9V4zM8 4h8M7.500 15h9" /></Icon>,
+  sales: <Icon><rect x="2" y="6" width="20" height="12" rx="2" /><circle cx="12" cy="12" r="3" /><path d="M6 12h.01M18 12h.01" /></Icon>,
+  legal: <Icon><path d="M12 3v18M5 7h14M5 7l-3 7a3 3 0 0 0 6 0L5 7zM19 7l-3 7a3 3 0 0 0 6 0l-3-7zM8 21h8" /></Icon>,
+  'sales-leads': <Icon><path d="M3 17l6-6 4 4 8-8M15 7h6v6" /></Icon>,
+  doctors: <Icon><path d="M6 3v6a4 4 0 0 0 8 0V3M10 13v3a4 4 0 0 0 8 0v-1" /><circle cx="18" cy="12" r="2" /></Icon>,
+  employees: <Icon><circle cx="9" cy="8" r="3.500" /><path d="M2 20c0-3.500 3-6 7-6s7 2.500 7 6M17 5a3.500 3.500 0 0 1 0 6.500M22 20c0-3-2-5-5-5.600" /></Icon>
+};
+
 function Sidebar({ page, setPage, collapsed }) {
   const { t } = useLang();
+  const groups = NAV_GROUPS
+    .map((g) => ({ ...g, items: g.items.filter((k) => NAV_KEYS.includes(k)) }))
+    .filter((g) => g.items.length > 0);
   return (
-    <aside
-      style={{
-        width: collapsed ? 0 : 220,
-        padding: collapsed ? 0 : '20px 16px',
-        overflow: 'hidden',
-        flexShrink: 0,
-        transition: 'width 0.2s ease',
-        background: 'var(--color-surface)',
-        borderInlineStart: collapsed ? 'none' : '1px solid var(--color-border)',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 24
-      }}
-    >
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+    <aside className={`sidebar${collapsed ? ' is-collapsed' : ''}`}>
+      <div className="sidebar-brand">
         <img src="/logo-icon.png" alt="" style={{ height: 28 }} />
-        <span style={{ fontWeight: 700, color: 'var(--color-ink)' }}>{t.appName}</span>
+        <span className="sidebar-brand-name">{t.appName}</span>
       </div>
 
-      <nav style={{ display: 'grid', gap: 4 }}>
-        {NAV_KEYS.map((key) => {
-          const active = page === key;
-          return (
-            <button
-              key={key}
-              type="button"
-              onClick={() => setPage(key)}
-              className={active ? '' : 'secondary'}
-              style={{
-                textAlign: 'start',
-                border: 'none',
-                borderInlineEnd: active ? '3px solid var(--color-primary-dark)' : '3px solid transparent',
-                borderRadius: 'var(--radius-sm)',
-                background: active ? 'var(--color-primary-tint)' : 'transparent',
-                color: active ? 'var(--color-primary-dark)' : 'var(--color-ink-soft)',
-                fontWeight: active ? 700 : 500
-              }}
-            >
-              {t.nav[key]}
-            </button>
-          );
-        })}
+      <nav className="sidebar-nav">
+        {groups.map((g, i) => (
+          <div key={g.key} className="sidebar-group">
+            {i > 0 && <hr className="sidebar-divider" />}
+            <div className="sidebar-group-label">{t.navGroups[g.key]}</div>
+            {g.items.map((key) => {
+              const active = page === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setPage(key)}
+                  className={`sidebar-item${active ? ' is-active' : ''}`}
+                  title={t.nav[key]}
+                  aria-current={active ? 'page' : undefined}
+                >
+                  <span className="sidebar-icon">{NAV_ICONS[key]}</span>
+                  <span className="sidebar-label">{t.nav[key]}</span>
+                </button>
+              );
+            })}
+          </div>
+        ))}
       </nav>
     </aside>
   );
@@ -904,6 +919,8 @@ export default function App() {
           {page === 'appointments' && <AppointmentsPage />}
           {page === 'visits' && <VisitsPage currentUser={currentUser} />}
           {page === 'sales-leads' && <SalesLeadsPage currentUser={currentUser} />}
+          {page === 'sales' && <SalesCasesPage currentUser={currentUser} />}
+          {page === 'legal' && <LegalCasesPage currentUser={currentUser} />}
           {page === 'clinic' && (
             <ClinicPage onOpenConsultation={(visitId) => { setConsultationVisitId(visitId); setPage('consultation'); }} />
           )}

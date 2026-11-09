@@ -1,3 +1,6 @@
+USE DentalClinicDB_dev;
+GO
+
 -- 0010: حذف ناعم للزيارات
 -- آمن للتشغيل أكثر من مرة (idempotent)
 
